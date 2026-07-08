@@ -9,11 +9,13 @@ public partial class GameScene : Node2D
 	private const int PerfectWindowMs = 80;
 	private const int GoodWindowMs = 180;
 	private const int SongEndDelayMs = 900;
-	private const int ChartStartDelayMs = 1000;
 	private const int ThrowLeadMs = 800;
 	private const ulong ResultRetryLockMs = 700;
 
 	private GameManager gameManager;
+	private AudioManager audioManager;
+	private ChartManager chartManager;
+	private JudgeManager judgeManager;
 	private Node2D worldCharacter;
 	private Node2D visualLayer;
 	private Sprite2D screenCharacter;
@@ -34,7 +36,6 @@ public partial class GameScene : Node2D
 	private int activeThrowNoteIndex = -1;
 	private int[][] chart;
 	private int currentNoteIndex;
-	private ulong songStartedAt;
 	private ulong resultShownAt;
 	private bool isPlaying;
 
@@ -43,10 +44,15 @@ public partial class GameScene : Node2D
 		GD.Print("GameScene Ready");
 
 		gameManager = GetNode<GameManager>("GameManager");
+		audioManager = GetNodeOrNull<AudioManager>("GamePlay/AudioManager");
+		chartManager = GetNodeOrNull<ChartManager>("GamePlay/ChartManager");
+		judgeManager = GetNodeOrNull<JudgeManager>("GamePlay/JudgeManager");
 		worldCharacter = GetNodeOrNull<Node2D>("Karateman");
 		gameManager.StateChanged += OnStateChanged;
 		gameManager.ScoreChanged += OnScoreChanged;
 		gameManager.ResultReady += OnResultReady;
+		if (judgeManager != null)
+			judgeManager.Judged += OnJudged;
 
 		characterTexture = LoadTextureFromFile("res://assets/character.png");
 		throwTexture = LoadTextureFromFile("res://assets/bulb.png");
@@ -54,7 +60,6 @@ public partial class GameScene : Node2D
 		BindUi();
 		EnsureScreenVisuals();
 		ApplyResponsiveLayout();
-		LoadChart();
 		EmitSignal(SignalName.GetLoading);
 		ShowPlayUi(false);
 		ShowResultUi(false);
@@ -69,23 +74,16 @@ public partial class GameScene : Node2D
 			return;
 
 		int elapsed = GetSongElapsedMs();
-		ResolveExpiredNotes(elapsed);
 		UpdatePrompt(elapsed);
 
 		int lastNoteTime = chart[0][chart[0].Length - 1];
-		if (currentNoteIndex >= chart[0].Length && elapsed >= lastNoteTime + SongEndDelayMs)
+		int resolvedNoteIndex = chartManager == null ? currentNoteIndex : chartManager.judgeNote;
+		if (resolvedNoteIndex >= chart[0].Length && elapsed >= lastNoteTime + SongEndDelayMs)
 			FinishSong();
 	}
 
 	public override void _UnhandledInput(InputEvent @event)
 	{
-		if (isPlaying && IsRhythmInput(@event))
-		{
-			JudgeInput();
-			GetViewport().SetInputAsHandled();
-			return;
-		}
-
 		if (gameManager.State == GameStates.RESULT && IsRhythmInput(@event) && Time.GetTicksMsec() - resultShownAt >= ResultRetryLockMs)
 		{
 			StartSong();
@@ -146,8 +144,6 @@ public partial class GameScene : Node2D
 	{
 		Score.bpm = Bpm;
 		chart = Score.GetScore(Bpm, Score.score1);
-		for (int i = 0; i < chart[0].Length; i++)
-			chart[0][i] += ChartStartDelayMs;
 		currentNoteIndex = 0;
 	}
 
@@ -159,12 +155,21 @@ public partial class GameScene : Node2D
 
 	private void StartSong()
 	{
-		LoadChart();
+		if (chartManager != null)
+		{
+			chartManager.PrepareChart(Bpm, Score.score1);
+			chart = chartManager.chart;
+		}
+		else
+		{
+			LoadChart();
+		}
+
 		RemoveThrowVisual();
 		ApplyResponsiveLayout();
+		audioManager?.PlaySong();
 		gameManager.StartGame(chart[0].Length);
 		currentNoteIndex = 0;
-		songStartedAt = Time.GetTicksMsec();
 		isPlaying = true;
 		ShowPlayUi(true);
 		ShowResultUi(false);
@@ -273,13 +278,14 @@ public partial class GameScene : Node2D
 		if (promptLabel == null)
 			return;
 
-		if (currentNoteIndex >= chart[0].Length)
+		int nextNoteIndex = chartManager == null ? currentNoteIndex : chartManager.judgeNote;
+		if (nextNoteIndex >= chart[0].Length)
 		{
 			promptLabel.Text = "Finish!";
 			return;
 		}
 
-		int diff = chart[0][currentNoteIndex] - elapsed;
+		int diff = chart[0][nextNoteIndex] - elapsed;
 		if (Mathf.Abs(diff) <= GoodWindowMs)
 			promptLabel.Text = "HIT!";
 		else if (diff > 0)
@@ -291,6 +297,7 @@ public partial class GameScene : Node2D
 	private void FinishSong()
 	{
 		isPlaying = false;
+		audioManager?.StopSong();
 		RemoveThrowVisual();
 		ShowPlayUi(false);
 		gameManager.ShowResult();
@@ -318,6 +325,18 @@ public partial class GameScene : Node2D
 			resultGuideLabel.Text = "Space / Tap: Retry";
 	}
 
+	private void OnJudged(int type)
+	{
+		SetJudgeText(type switch
+		{
+			0 => "PERFECT",
+			1 => "GOOD",
+			2 => "MISS",
+			3 => "EARLY",
+			_ => ""
+		});
+	}
+
 	private void ShowPlayUi(bool visible)
 	{
 		if (playUI != null)
@@ -338,7 +357,7 @@ public partial class GameScene : Node2D
 
 	private int GetSongElapsedMs()
 	{
-		return (int)(Time.GetTicksMsec() - songStartedAt);
+		return chartManager == null ? 0 : chartManager.GetTime();
 	}
 
 	private static Texture2D LoadTextureFromFile(string path)
